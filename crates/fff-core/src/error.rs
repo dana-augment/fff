@@ -5,6 +5,10 @@ use std::path::StripPrefixError;
 pub enum Error {
     #[error("Thread panicked")]
     ThreadPanic,
+    #[error("Failed to spawn background thread: {0}")]
+    ThreadSpawn(std::io::Error),
+    #[error("Operation cancelled")]
+    Cancelled,
     #[error("Invalid path {0}")]
     InvalidPath(std::path::PathBuf),
     #[error(

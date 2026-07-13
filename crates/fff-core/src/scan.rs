@@ -9,6 +9,7 @@ use crate::background_watcher::BackgroundWatcher;
 use crate::bigram_filter::{build_bigram_index, sniff_binary_for_non_indexable};
 use crate::error::Error;
 use crate::file_picker::FFFMode;
+use crate::lifecycle::{LifecycleMonitor, ScanCompletion};
 use crate::parallelism::BACKGROUND_THREAD_POOL;
 use crate::shared::{SharedFilePicker, SharedFrecency};
 use crate::types::ContentCacheBudget;
@@ -17,6 +18,7 @@ use crate::types::ContentCacheBudget;
 pub(crate) struct ScanSignals {
     /// Set to `true` while any scan phase is running
     pub(crate) scanning: Arc<AtomicBool>,
+    pub(crate) active_scan_jobs: Arc<AtomicUsize>,
     /// Set to `true` once the filesystem watcher has been installed
     pub(crate) watcher_ready: Arc<AtomicBool>,
     /// Indicates that that owning picker was requested to shut down
@@ -27,6 +29,7 @@ pub(crate) struct ScanSignals {
     /// DO NOT set or clear this manually — it is managed exclusively by the
     /// PostScanSnapshot lifecycle.
     pub(crate) post_scan_indexing_active: Arc<AtomicBool>,
+    pub(crate) lifecycle: LifecycleMonitor,
 }
 
 /// Which optional phases a scan should run.
@@ -141,15 +144,26 @@ impl ScanJob {
     /// the kernel drifts those workers onto E-cores. On chromium that turns a
     /// ~800 ms walk into ~3 s.
     pub fn spawn(self) {
+        let initial = self.config.install_watcher;
+        self.signals
+            .lifecycle
+            .scan_started(initial, self.config.watch);
+        self.signals.active_scan_jobs.fetch_add(1, Ordering::AcqRel);
         self.signals.scanning.store(true, Ordering::Release);
         let span = self.trace_span.clone();
+        let signals = self.signals.clone();
         BACKGROUND_THREAD_POOL.spawn(move || {
             let _g = span.enter();
-            self.run();
+            let completion = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run()))
+                .unwrap_or_else(|_| {
+                    error!("scan worker panicked");
+                    ScanCompletion::Failed("scan worker panicked".into())
+                });
+            signals.lifecycle.scan_finished(completion, initial);
         });
     }
 
-    fn run(self) {
+    fn run(self) -> ScanCompletion {
         let Self {
             shared_picker,
             shared_frecency,
@@ -161,10 +175,13 @@ impl ScanJob {
             trace_span: _,
         } = self;
 
-        let _scanning = ScanningGuard::new(&signals, config.install_watcher);
+        let _scanning = ScanningGuard::new(&signals);
         scanned_files_counter.store(0, Ordering::Relaxed);
 
-        // 1. Walk the file system and collect the list of files
+        if signals.cancelled.load(Ordering::Acquire) {
+            return ScanCompletion::Cancelled;
+        }
+
         let git_workdir = FileSync::discover_git_workdir(&base_path);
         let sync = match FileSync::walk_filesystem(
             &base_path,
@@ -173,22 +190,26 @@ impl ScanJob {
             &shared_frecency,
             mode,
             config.follow_symlinks,
+            &signals.cancelled,
         ) {
             Ok(sync) => sync,
             Err(e) => {
+                if signals.cancelled.load(Ordering::Acquire) {
+                    info!("scan cancelled during filesystem walk");
+                    return ScanCompletion::Cancelled;
+                }
                 error!(?e, "scan walk failed");
-                return;
+                return ScanCompletion::Failed(e.to_string());
             }
         };
 
-        // 2. Populate the file list
         let git_status_worker;
         if let Ok(mut guard) = shared_picker.write()
             && let Some(picker) = guard.as_mut()
         {
             if signals.cancelled.load(Ordering::Acquire) {
                 info!("scan cancelled between walk and commit, discarding");
-                return;
+                return ScanCompletion::Cancelled;
             }
 
             let live_count = sync.live_count;
@@ -198,20 +219,18 @@ impl ScanJob {
             if config.auto_cache_budget && !picker.has_explicit_cache_budget() {
                 picker.set_cache_budget(ContentCacheBudget::new_for_repo(live_count));
             }
+        } else if signals.cancelled.load(Ordering::Acquire) {
+            return ScanCompletion::Cancelled;
         } else {
             error!("failed to install scan results into picker");
-            return;
+            return ScanCompletion::Failed("file picker disappeared during scan".into());
         }
 
-        // Spawn the git status worker once. BUG PINNNING. If the user initiated git in the folder
-        // which is a real use case we need to have a way to start the git worker background thread dynamically
         if git_workdir.is_some() && !signals.cancelled.load(Ordering::Acquire) {
             git_status_worker.spawn_once(shared_picker.weaken(), shared_frecency.clone());
-            git_status_worker.request_full_rescan(); // this runs anyway
+            git_status_worker.request_full_rescan();
         }
 
-        // BUG pinning: take the snapshot *before* the storing the scan=true, otherwise there is a tiny
-        // race window when there scanned is set to true, but `post_scan_indexing_active` flag is `false`
         let snapshot = if !signals.cancelled.load(Ordering::Acquire) {
             shared_picker.read().ok().and_then(|guard| {
                 guard
@@ -222,29 +241,25 @@ impl ScanJob {
             None
         };
 
-        signals.scanning.store(false, Ordering::Relaxed); // file are searchable
+        signals.scanning.store(false, Ordering::Release);
 
-        // in case we do a rescan, we have to resubscribe a watcher to the new set of directories
-        // all the already watched directories are not going to be resubscribed (this is internally deduped)
         if !config.install_watcher && !signals.cancelled.load(Ordering::Acquire) {
             rescubscribe_watcher_post_scan(&shared_picker);
         }
 
-        // 3. Runs post scna in parallel with git status collection
         if !signals.cancelled.load(Ordering::Acquire)
-            && let Some(snap) = snapshot.as_ref()
+            && let Some(snapshot) = snapshot.as_ref()
         {
-            Self::run_post_scan(&shared_picker, &signals, &config, snap);
+            Self::run_post_scan(&shared_picker, &signals, &config, snapshot);
         }
 
-        drop(snapshot); // SNAPSHOT SHOULD NOT BE USED AFTER THIS POINT
+        drop(snapshot);
 
-        // 5. Install filesystem watcher (initial scan only).
-        if config.install_watcher && config.watch && !signals.cancelled.load(Ordering::Acquire) {
-            let shared_picker: &SharedFilePicker = &shared_picker;
-            let shared_frecency: &SharedFrecency = &shared_frecency;
-            let base_path: &std::path::Path = &base_path;
+        if signals.cancelled.load(Ordering::Acquire) {
+            return ScanCompletion::Cancelled;
+        }
 
+        if config.install_watcher && config.watch {
             match BackgroundWatcher::new(
                 base_path.to_path_buf(),
                 git_workdir,
@@ -255,38 +270,54 @@ impl ScanJob {
                 config.enable_home_dir_scanning,
                 git_status_worker,
                 tracing::Span::current(),
+                signals.clone(),
             ) {
-                Ok(watcher) => {
-                    if let Ok(mut guard) = shared_picker.write()
+                Ok(mut watcher) => {
+                    if signals.cancelled.load(Ordering::Acquire) {
+                        watcher.stop();
+                        return ScanCompletion::Cancelled;
+                    }
+
+                    let installed = if let Ok(mut guard) = shared_picker.write()
                         && let Some(picker) = guard.as_mut()
                     {
                         picker.background_watcher = Some(watcher);
+                        true
+                    } else {
+                        watcher.stop();
+                        false
+                    };
+
+                    if installed {
+                        signals.watcher_ready.store(true, Ordering::Release);
+                        signals.lifecycle.watcher_ready();
+                    } else if signals.cancelled.load(Ordering::Acquire) {
+                        return ScanCompletion::Cancelled;
+                    } else {
+                        let message = "file picker disappeared during watcher installation";
+                        signals.lifecycle.watcher_failed(message.into());
+                        return ScanCompletion::Failed(message.into());
                     }
                 }
                 Err(e) => error!(?e, "failed to initialize background watcher"),
-            };
+            }
         }
 
-        // 6. Drain any rescan that arrived while we were busy.
-        // if user initiated a new rescan we had no way to cancel current post scan, so do it again
-        if !signals.cancelled.load(Ordering::Acquire)
-            && signals.rescan_pending.swap(false, Ordering::AcqRel)
-        {
+        if signals.rescan_pending.swap(false, Ordering::AcqRel) {
             match Self::new_rescan(&shared_picker, &shared_frecency) {
                 Ok(Some(follow_up)) => {
                     info!("Rescheduling deferred rescan after current scan finished");
                     follow_up.spawn();
                 }
-                Ok(None) => {
-                    // this should be practically impossible because we do not have any
-                    // queue, but if somehow a new rescan was triggered JUST IN THIS MOMENT
-                    // just ignore it because the ongoing one is fresh enough
-                    tracing::warn!("Post scan was re-triggered, ignoring");
-                }
-                Err(e) => {
-                    error!(?e, "Failed to reschedule deferred rescan");
-                }
+                Ok(None) => tracing::warn!("Post scan was re-triggered, ignoring"),
+                Err(e) => error!(?e, "Failed to reschedule deferred rescan"),
             }
+        }
+
+        if signals.cancelled.load(Ordering::Acquire) {
+            ScanCompletion::Cancelled
+        } else {
+            ScanCompletion::Ready
         }
     }
 
@@ -355,29 +386,20 @@ impl ScanJob {
     }
 }
 
-/// RAII helper that flips the `scanning` signal on construction and
-/// resets it on drop (so early-returns can't leave it stuck on `true`).
-/// Also drives the `watcher_ready` signal on the initial-scan path.
 struct ScanningGuard<'a> {
     signals: &'a ScanSignals,
-    release_watcher_ready_on_drop: bool,
 }
 
 impl<'a> ScanningGuard<'a> {
-    fn new(signals: &'a ScanSignals, release_watcher_ready_on_drop: bool) -> Self {
-        signals.scanning.store(true, Ordering::Relaxed);
-        Self {
-            signals,
-            release_watcher_ready_on_drop,
-        }
+    fn new(signals: &'a ScanSignals) -> Self {
+        Self { signals }
     }
 }
 
 impl Drop for ScanningGuard<'_> {
     fn drop(&mut self) {
-        self.signals.scanning.store(false, Ordering::Relaxed);
-        if self.release_watcher_ready_on_drop {
-            self.signals.watcher_ready.store(true, Ordering::Release);
+        if self.signals.active_scan_jobs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.signals.scanning.store(false, Ordering::Release);
         }
     }
 }

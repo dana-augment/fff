@@ -1,3 +1,4 @@
+use crate::lifecycle::LifecycleMonitor;
 use crate::shared::{SharedFrecency, WeakFilePicker};
 use ahash::AHashSet;
 use parking_lot::{Condvar, Mutex};
@@ -20,18 +21,28 @@ impl Pending {
 }
 
 /// Condvar based queue that is used for batch processing events
+struct GitThreadGuard(LifecycleMonitor);
+
+impl Drop for GitThreadGuard {
+    fn drop(&mut self) {
+        self.0.git_thread_stopped();
+    }
+}
+
 pub(crate) struct GitStatusWorker {
     state: Mutex<Pending>,
     cv: Condvar,
     consumer_spawned: AtomicBool,
+    lifecycle: LifecycleMonitor,
 }
 
 impl GitStatusWorker {
-    pub(crate) fn new() -> Arc<Self> {
+    pub(crate) fn new(lifecycle: LifecycleMonitor) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(Pending::default()),
             cv: Condvar::new(),
             consumer_spawned: AtomicBool::new(false),
+            lifecycle,
         })
     }
 
@@ -93,9 +104,13 @@ impl GitStatusWorker {
         weak_picker: WeakFilePicker,
         frecency: SharedFrecency,
     ) {
-        let _ = std::thread::Builder::new()
+        mailbox.lifecycle.git_thread_started();
+        let lifecycle = mailbox.lifecycle.clone();
+        let lifecycle_on_spawn_error = lifecycle.clone();
+        if let Err(err) = std::thread::Builder::new()
             .name("fff-git-status".into())
             .spawn(move || {
+                let _thread_guard = GitThreadGuard(lifecycle);
                 while let Some(work) = mailbox.wait_and_take() {
                     let Some(picker) = weak_picker.upgrade() else {
                         break;
@@ -115,6 +130,9 @@ impl GitStatusWorker {
 
                 tracing::info!("git-status worker stopped");
             })
-            .inspect_err(|err| tracing::error!(?err, "Failed to spawn git status worker"));
+        {
+            lifecycle_on_spawn_error.git_thread_stopped();
+            tracing::error!(?err, "Failed to spawn git status worker");
+        }
     }
 }

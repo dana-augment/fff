@@ -2,34 +2,44 @@ use crate::constants::MAX_OVERFLOW_FILES;
 use crate::error::Error;
 use crate::file_picker::FFFMode;
 use crate::git_status_worker::GitStatusWorker;
+use crate::lifecycle::LifecycleMonitor;
+use crate::scan::ScanSignals;
 use crate::shared::{SharedFilePicker, SharedFrecency};
 use crate::sort_buffer::sort_with_buffer;
 use git2::Repository;
 use notify::event::{AccessKind, AccessMode};
 use notify::{Config, EventKind, EventKindMask, RecursiveMode};
 use notify_debouncer_full::{DebounceEventResult, DebouncedEvent, NoCache, new_debouncer_opt};
-use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 use tracing::{Level, debug, error, info, warn};
 
 type Debouncer = notify_debouncer_full::Debouncer<notify::RecommendedWatcher, NoCache>;
 
-/// Owns the file-system watcher and guarantees that all background threads
-/// are fully joined before `stop()` / `Drop` returns.
+enum WatcherCommand {
+    Watch(PathBuf),
+    Stop,
+}
+
+struct WatcherThreadGuard(LifecycleMonitor);
+
+impl Drop for WatcherThreadGuard {
+    fn drop(&mut self) {
+        self.0.watcher_thread_stopped();
+    }
+}
+
+/// Owns the file-system watcher. `stop` signals asynchronously; managed
+/// lifecycles can await the owner and debouncer through `wait_for_termination`.
 pub struct BackgroundWatcher {
-    debouncer: Arc<Mutex<Option<Debouncer>>>,
-    watch_tx: Option<mpsc::Sender<PathBuf>>,
-    owner_thread: Option<std::thread::JoinHandle<()>>,
+    command_tx: Option<mpsc::Sender<WatcherCommand>>,
+    _owner_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 const DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(50);
-/// On macOS, each `watch()` call creates a separate FSEventStream. When the
-/// number of directories exceeds this threshold we fall back to a single
-/// recursive watch to avoid exhausting the per-process stream limit.
-const MAX_MACOS_NONRECURSIVE_WATCHES: usize = 4096;
 /// Minimum seconds between frecency tracks of the same file in AI mode.
 /// Prevents score inflation from rapid burst edits by AI agents.
 const AI_MODE_COOLDOWN_SECS: u64 = 5 * 60;
@@ -46,6 +56,7 @@ impl BackgroundWatcher {
         enable_home_dir_scanning: bool,
         git_status_worker: Arc<GitStatusWorker>,
         trace_span: tracing::Span,
+        signals: ScanSignals,
     ) -> Result<Self, Error> {
         info!(
             "Initializing background watcher for path: {}, mode: {:?}",
@@ -53,96 +64,78 @@ impl BackgroundWatcher {
             mode,
         );
 
-        // by default we do not want to allow users to search their FS root, this is very error prone
-        // though some consumers would specifically allow that e.g. unikernels, windows disc
-        // partition or sub file systems. By default - fail, unless user permits
         let is_fs_root = base_path.parent().is_none();
-        // use rust's path api for maximum reliability of the comparison
         let is_home_dir = Some(&base_path) == dirs::home_dir().as_ref();
 
         if (is_fs_root && !enable_fs_root_scanning) || (is_home_dir && !enable_home_dir_scanning) {
-            return Err(Error::FilesystemRoot(base_path));
+            let error = Error::FilesystemRoot(base_path);
+            signals.lifecycle.watcher_failed(error.to_string());
+            return Err(error);
         }
 
-        // macOS: always use a single recursive FSEvent stream.
-        // Per-dir NonRecursive watches create one FSEvent stream per dir.
-        // The per-process FSEvent cap is lower than expected in practice
-        // (4096 per process, but FFF usually is running within code editors),
-        // and each failed `watch()` after the cap blocks ~40 ms on kernel retry.
-        // Yes we pay for filtering events on handler phase but it is usable
-        //
-        // Windows doesn't seem to have a hard cap, but in practice non recursive watching
-        // does a way worse job and often looses events which is not an option for us.
-        //
-        // Linux keeps the per-dir NonRecursive strategy: inotify has no
-        // kernel-level watcher recursion, so we have to manually watch every single interested
-        // directory for watch events which is in practice stable and fast if system has enough
-        // spare watcher (configurable by the user, usually 100k - 1m)
         let use_recursive = cfg!(any(target_os = "macos", target_os = "windows"));
-
-        let (watch_tx, watch_rx) = mpsc::channel::<PathBuf>();
-        let watch_tx_for_debouncer = watch_tx.clone();
+        let (command_tx, command_rx) = mpsc::channel::<WatcherCommand>();
 
         let owner_weak_picker = shared_picker.weaken();
         let owner_git_workdir = git_workdir.clone();
         let owner_git_worker = Arc::clone(&git_status_worker);
 
-        let debouncer = Self::create_debouncer(
+        let debouncer = match Self::create_debouncer(
             base_path,
             git_workdir,
             shared_picker,
             shared_frecency,
             mode,
             use_recursive,
-            watch_tx_for_debouncer,
+            command_tx.clone(),
             git_status_worker,
-        )?;
+            signals.clone(),
+        ) {
+            Ok(debouncer) => debouncer,
+            Err(error) => {
+                signals.lifecycle.watcher_failed(error.to_string());
+                return Err(error);
+            }
+        };
 
         info!("Background file watcher initialized successfully");
 
-        // debouncer is shared with the owner thread, once it's dropped the thread is closed
-        let debouncer = Arc::new(Mutex::new(Some(debouncer)));
-        // Only the Linux per-dir-watch branch needs this clone; on other
-        // platforms the owner thread never touches the debouncer.
-        #[cfg(target_os = "linux")]
-        let owner_debouncer = Arc::clone(&debouncer);
-
         let owner_span = trace_span.clone();
-        let owner_thread = std::thread::Builder::new()
+        let owner_signals = signals.clone();
+        signals.lifecycle.watcher_thread_started();
+        let owner_thread = match std::thread::Builder::new()
             .name("fff-watcher-own".into())
             .spawn(move || {
                 let _g = owner_span.enter();
-                while let Ok(dir) = watch_rx.recv() {
-                    // if the picker is dropped we do need to exit the loop
+                let _thread_guard = WatcherThreadGuard(owner_signals.lifecycle.clone());
+                let mut debouncer = debouncer;
+
+                loop {
+                    if owner_signals.cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    let dir = match command_rx.recv_timeout(Duration::from_millis(10)) {
+                        Ok(WatcherCommand::Watch(dir)) => dir,
+                        Ok(WatcherCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    };
+
                     let Some(strong_picker) = owner_weak_picker.upgrade() else {
                         break;
                     };
 
-                    // Only inotify (Linux) has no kernel-level recursion, so
-                    // it's the only platform that needs a per-subdir watch to
-                    // be registered at runtime. macOS FSEvents and Windows
-                    // ReadDirectoryChangesW are already watching recursively
-                    // from the base path (see `create_debouncer`), and
-                    // registering a second overlapping stream there produces
-                    // duplicate/out-of-order events.
                     #[cfg(target_os = "linux")]
-                    {
-                        // Register the new directory with the debouncer, then
-                        // drop the mutex BEFORE doing picker-side work — see
-                        // the comment on `BackgroundWatcher::stop` for the
-                        // lock-ordering rationale.
-                        let mut guard = owner_debouncer.lock();
-                        let Some(debouncer) = guard.as_mut() else {
-                            break;
-                        };
-
-                        if let Err(e) = debouncer.watch(&dir, RecursiveMode::NonRecursive) {
-                            warn!(
-                                ?e,
-                                dir = %dir.display(),
-                                "Failed to init watcher for new directory"
-                            );
-                        }
+                    if let Err(error) = debouncer.watch(&dir, RecursiveMode::NonRecursive) {
+                        owner_signals.lifecycle.watcher_failed(error.to_string());
+                        warn!(
+                            ?error,
+                            dir = %dir.display(),
+                            "Failed to init watcher for new directory"
+                        );
+                        break;
                     }
 
                     track_files_from_new_directories(
@@ -151,19 +144,23 @@ impl BackgroundWatcher {
                         &owner_git_workdir,
                         &owner_git_worker,
                     );
-
-                    // Transient strong ref drops here, back
-                    // to weak-only before the next `recv()`.
                 }
 
+                debouncer.stop();
+                owner_signals.watcher_ready.store(false, Ordering::Release);
                 tracing::info!("Background watcher is stopped");
-            })
-            .expect("failed to spawn fff-watcher-owner thread");
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                signals.lifecycle.watcher_thread_stopped();
+                signals.lifecycle.watcher_failed(error.to_string());
+                return Err(Error::ThreadSpawn(error));
+            }
+        };
 
         Ok(Self {
-            debouncer,
-            watch_tx: Some(watch_tx),
-            owner_thread: Some(owner_thread),
+            command_tx: Some(command_tx),
+            _owner_thread: Some(owner_thread),
         })
     }
 
@@ -175,16 +172,12 @@ impl BackgroundWatcher {
         shared_frecency: SharedFrecency,
         mode: FFFMode,
         use_recursive: bool,
-        watch_tx: mpsc::Sender<PathBuf>,
+        command_tx: mpsc::Sender<WatcherCommand>,
         git_status_worker: Arc<GitStatusWorker>,
+        signals: ScanSignals,
     ) -> Result<Debouncer, Error> {
         let config = Config::default()
-            // do not follow symlinks as then notifiers spawns a bunch of events for symlinked
-            // files that could be git ignored, we have to property differentiate those and if
-            // the file was edited through a
             .with_follow_symlinks(false)
-            // only the actual modification events, ignore the open syscals that we can generate by
-            // our own grep calls and preview window rendering
             .with_event_kinds(EventKindMask::CORE);
 
         let git_workdir_for_handler = git_workdir.clone();
@@ -193,63 +186,68 @@ impl BackgroundWatcher {
         let file_picker = shared_picker.weaken();
         let mut debouncer = new_debouncer_opt(
             DEBOUNCE_TIMEOUT,
-            Some(DEBOUNCE_TIMEOUT / 2), // tick rate for the event span
+            Some(DEBOUNCE_TIMEOUT / 2),
             {
-                move |result: DebounceEventResult| match result {
-                    Ok(events) => {
-                        let Some(file_picker) = file_picker.upgrade() else {
-                            return;
-                        };
+                move |result: DebounceEventResult| {
+                    if signals.cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
 
-                        let new_dirs = handle_debounced_events(
-                            mode,
-                            events,
-                            &base_path_for_handler,
-                            &git_workdir_for_handler,
-                            &file_picker,
-                            &shared_frecency,
-                            &git_status_worker,
-                        );
+                    match result {
+                        Ok(events) => {
+                            let Some(file_picker) = file_picker.upgrade() else {
+                                return;
+                            };
 
-                        // every new directory created has to be reflected in the picker state
-                        for dir in new_dirs {
-                            if let Err(e) = watch_tx.send(dir) {
-                                error!(?e, "Failed to send directory update error");
+                            let new_dirs = handle_debounced_events(
+                                mode,
+                                events,
+                                &base_path_for_handler,
+                                &git_workdir_for_handler,
+                                &file_picker,
+                                &shared_frecency,
+                                &git_status_worker,
+                            );
+
+                            for dir in new_dirs {
+                                if let Err(e) = command_tx.send(WatcherCommand::Watch(dir)) {
+                                    error!(?e, "Failed to send directory update error");
+                                }
                             }
                         }
-                    }
-                    Err(errors) => {
-                        error!("File watcher errors: {:?}", errors);
+                        Err(errors) => {
+                            let message = format!("{errors:?}");
+                            signals.lifecycle.watcher_failed(message);
+                            let _ = command_tx.send(WatcherCommand::Stop);
+                            error!("File watcher errors: {:?}", errors);
+                        }
                     }
                 }
             },
-            // There is an issue with recommended cache implementation on macos
-            // it keeps track of all the files added to the watcher which is not a problem
-            // for us because any rename to the file will anyway require the removing from the
-            // ordedred index and adding it back with the new name
             NoCache::new(),
             config,
         )?;
 
         if use_recursive {
-            // if the platform supports native watcher recursion
-            debouncer.watch(base_path.as_path(), RecursiveMode::Recursive)?;
+            if let Err(error) = debouncer.watch(base_path.as_path(), RecursiveMode::Recursive) {
+                debouncer.stop();
+                return Err(error.into());
+            }
             info!(
-                "File watcher initialized with single recursive watch on {} \
-                 (exceeded threshold of {})",
+                "File watcher initialized with single recursive watch on {}",
                 base_path.display(),
-                MAX_MACOS_NONRECURSIVE_WATCHES,
             );
         } else {
-            debouncer.watch(base_path.as_path(), RecursiveMode::NonRecursive)?;
+            if let Err(error) = debouncer.watch(base_path.as_path(), RecursiveMode::NonRecursive) {
+                debouncer.stop();
+                return Err(error.into());
+            }
 
             const MAX_CONSECUTIVE_WATCH_FAILURES: usize = 16;
-
             let mut watched = 0usize;
             let mut consecutive_failures = 0usize;
+            let mut watch_error = None;
 
-            // `inotify` is fast-fail: on ENOSPC it returns
-            // immediately, no kernel retry loop, so holding this lock is free
             if let Some(guard) = shared_picker_for_watching.read().ok()
                 && let Some(picker) = guard.as_ref()
             {
@@ -261,19 +259,20 @@ impl BackgroundWatcher {
                             consecutive_failures = 0;
                             ControlFlow::Continue(())
                         }
-                        Err(e) => {
+                        Err(error) => {
                             consecutive_failures += 1;
                             if consecutive_failures <= 4 {
-                                warn!("Failed to watch directory {}: {}", dir.display(), e);
+                                warn!("Failed to watch directory {}: {}", dir.display(), error);
+                            }
+                            if watch_error.is_none() {
+                                watch_error = Some(error);
                             }
 
                             if consecutive_failures >= MAX_CONSECUTIVE_WATCH_FAILURES {
                                 warn!(
                                     consecutive_failures,
-                                    watched,
-                                    "Giving up setting file watcher for all the directories. Check if your system has enough fs watchers limit."
+                                    watched, "Giving up setting file watcher for all directories"
                                 );
-
                                 ControlFlow::Break(())
                             } else {
                                 ControlFlow::Continue(())
@@ -283,6 +282,11 @@ impl BackgroundWatcher {
                 });
             }
 
+            if let Some(error) = watch_error {
+                debouncer.stop();
+                return Err(error.into());
+            }
+
             tracing::info!(
                 ?watched,
                 path = ?base_path.display(),
@@ -290,29 +294,21 @@ impl BackgroundWatcher {
             );
         }
 
-        // The .git directory is excluded from the file list but we still need
-        // to observe changes that affect git status (staging, unstaging,
-        // committing, branch switches, merges, etc)
         watch_git_status_paths(&mut debouncer, git_workdir.as_ref());
-
         Ok(debouncer)
     }
 
     /// Signals the background watcher threads to shut down, doesn't guarantee to deallocate immediately
     pub fn stop(&mut self) {
-        self.watch_tx.take();
-        if let Some(debouncer) = self.debouncer.lock().take() {
-            debouncer.stop_nonblocking();
+        if let Some(tx) = self.command_tx.take() {
+            let _ = tx.send(WatcherCommand::Stop);
         }
-
-        self.owner_thread.take();
-
         info!("Background file watcher stop signaled");
     }
 
     pub(crate) fn request_watch_dir(&self, dir: PathBuf) -> bool {
-        match self.watch_tx.as_ref() {
-            Some(tx) => tx.send(dir).is_ok(),
+        match self.command_tx.as_ref() {
+            Some(tx) => tx.send(WatcherCommand::Watch(dir)).is_ok(),
             None => false,
         }
     }
@@ -809,6 +805,47 @@ fn watch_git_status_paths(debouncer: &mut Debouncer, git_workdir: Option<&PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watcher_startup_failure_is_observable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_path = tmp.path().to_path_buf();
+        std::fs::write(base_path.join("seed.txt"), b"seed").unwrap();
+
+        let picker = crate::FilePicker::new(crate::FilePickerOptions {
+            base_path: base_path.to_string_lossy().to_string(),
+            watch: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let signals = picker.scan_signals();
+        let lifecycle = signals.lifecycle.clone();
+        let git_status_worker = Arc::clone(&picker.git_status_worker);
+        let shared_picker = SharedFilePicker::default();
+        *shared_picker.write().unwrap() = Some(picker);
+        let retained_picker = shared_picker.clone();
+        tmp.close().unwrap();
+
+        let result = BackgroundWatcher::new(
+            base_path,
+            None,
+            shared_picker,
+            SharedFrecency::default(),
+            FFFMode::Neovim,
+            false,
+            false,
+            git_status_worker,
+            tracing::Span::none(),
+            signals,
+        );
+
+        assert!(result.is_err());
+        assert!(retained_picker.read().unwrap().is_some());
+        assert!(matches!(
+            lifecycle.status().watcher,
+            crate::WatcherState::Failed(_)
+        ));
+    }
 
     #[test]
     fn dotgit_status_filter_matches_worktree_state_changes() {

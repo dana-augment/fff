@@ -130,6 +130,10 @@ pub mod path_utils;
 pub mod types;
 pub use types::*;
 
+/// Managed picker lifecycle and observable scan/watcher outcomes.
+pub mod lifecycle;
+pub use lifecycle::*;
+
 pub mod constants;
 
 // ==================================

@@ -10,6 +10,15 @@ pub(crate) fn strip_line_terminators(bytes: &[u8]) -> &[u8] {
     &bytes[..len]
 }
 
+/// Why a grep invocation stopped searching files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GrepTermination {
+    #[default]
+    Complete,
+    DeadlineExceeded,
+    Aborted,
+}
+
 /// Result of a grep search with a list of matches, list of matched files, and metadata.
 #[derive(Debug, Clone, Default)]
 pub struct GrepResult<'a> {
@@ -27,10 +36,24 @@ pub struct GrepResult<'a> {
     /// The file offset to pass for the next page. `0` if there are no more files.
     /// Callers should store this and pass it as `file_offset` in the next call.
     pub next_file_offset: usize,
+    /// Unambiguous continuation offset. Unlike `next_file_offset`, `Some(0)`
+    /// represents a partial search stopped before the first file completed.
+    pub resume_file_offset: Option<usize>,
+    /// Whether execution completed, exceeded its deadline, or was aborted.
+    pub termination: GrepTermination,
     /// When regex mode fails to compile the pattern, the search falls back to
     /// literal matching and this field contains the compilation error message.
     /// The UI can display this to inform the user their regex was invalid.
     pub regex_fallback_error: Option<String>,
+}
+
+pub(crate) struct GrepProgress {
+    pub(crate) files_to_search_len: usize,
+    pub(crate) files_consumed: usize,
+    pub(crate) total_files_searched: usize,
+    pub(crate) total_files: usize,
+    pub(crate) filtered_file_count: usize,
+    pub(crate) termination: GrepTermination,
 }
 
 impl<'a> GrepResult<'a> {
@@ -43,75 +66,48 @@ impl<'a> GrepResult<'a> {
         }
     }
 
+    /// Return true when a deadline or abort stopped the search early.
+    pub fn is_partial(&self) -> bool {
+        self.termination != GrepTermination::Complete
+    }
+
     pub(crate) fn collect(
         per_file_results: Vec<(usize, &'a FileItem, Vec<GrepMatch>)>,
-        files_to_search_len: usize,
         options: &GrepSearchOptions,
-        total_files: usize,
-        filtered_file_count: usize,
-        budget_exceeded: bool,
+        progress: GrepProgress,
     ) -> Self {
-        let page_limit = options.page_limit;
-
-        // Each match stores a `file_index` pointing into `result_files` so that
-        // consumers (FFI JSON, Lua) can look up file metadata without duplicating
-        // it across every match from the same file
         let mut result_files: Vec<&'a FileItem> = Vec::new();
         let mut all_matches: Vec<GrepMatch> = Vec::new();
-        // files_consumed tracks how far into files_to_search we have advanced,
-        // counting every file whose results were emitted (with or without matches).
-        // We use the batch_idx of the last consumed file + 1, which is correct
-        // because per_file_results only contains files that had matches, and
-        // files between them that had no matches were still searched and can be
-        // safely skipped on the next page
-        let mut files_consumed: usize = 0;
 
-        for (batch_idx, file, file_matches) in per_file_results {
-            // batch_idx is the 0-based position in files_to_search.
-            // Advance files_consumed to include this file and all no-match files before it.
-            files_consumed = batch_idx + 1;
-
+        for (_, file, file_matches) in per_file_results {
             let file_result_idx = result_files.len();
             result_files.push(file);
 
-            for mut m in file_matches {
-                m.file_index = file_result_idx;
+            for mut grep_match in file_matches {
+                grep_match.file_index = file_result_idx;
                 if options.trim_whitespace {
-                    m.trim_leading_whitespace();
+                    grep_match.trim_leading_whitespace();
                 }
-                all_matches.push(m);
-            }
-
-            // page_limit is a soft cap: we always finish the current file before
-            // stopping, so no matches are dropped. A page may return up to
-            // page_limit + max_matches_per_file - 1 matches in the worst case
-            if all_matches.len() >= page_limit {
-                break;
+                all_matches.push(grep_match);
             }
         }
 
-        // If no file had any match, we searched the entire slice.
-        if result_files.is_empty() {
-            files_consumed = files_to_search_len;
-        }
-
-        let has_more = budget_exceeded
-            || (all_matches.len() >= page_limit && files_consumed < files_to_search_len);
-
-        let next_file_offset = if has_more {
-            options.file_offset + files_consumed
-        } else {
-            0
-        };
+        let has_more = progress.termination != GrepTermination::Complete
+            || (all_matches.len() >= options.page_limit
+                && progress.files_consumed < progress.files_to_search_len);
+        let resume_file_offset =
+            has_more.then_some(options.file_offset.saturating_add(progress.files_consumed));
 
         Self {
             matches: all_matches,
             files_with_matches: result_files.len(),
             files: result_files,
-            total_files_searched: files_consumed,
-            total_files,
-            filtered_file_count,
-            next_file_offset,
+            total_files_searched: progress.total_files_searched,
+            total_files: progress.total_files,
+            filtered_file_count: progress.filtered_file_count,
+            next_file_offset: resume_file_offset.unwrap_or(0),
+            resume_file_offset,
+            termination: progress.termination,
             regex_fallback_error: None,
         }
     }

@@ -4,7 +4,10 @@ use crate::{
     constraints::{ConstraintPlan, ConstraintsBuffers},
     simd_string_utils::memmem,
     sort_buffer::sort_with_buffer,
-    types::{ContentCacheBudget, FileItem, FileSliceExt, MmapSlot},
+    types::{
+        ContentCacheBudget, ContentReadConfig, ContentReadStrategy, FileItem, FileSliceExt,
+        MmapSlot,
+    },
 };
 use aho_corasick::AhoCorasick;
 use fff_grep::{
@@ -16,10 +19,9 @@ use rayon::prelude::*;
 use smallvec::SmallVec;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tracing::Level;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use super::utils::{GrepResult, strip_line_terminators};
+use super::utils::{GrepProgress, GrepResult, GrepTermination, strip_line_terminators};
 
 #[cfg(feature = "definitions")]
 #[inline]
@@ -232,7 +234,74 @@ struct GrepContext<'a, 'b> {
     overflow_arena: crate::simd_path::ArenaPtr,
     prefilter: Option<&'a memchr::memmem::Finder<'b>>,
     prefilter_case_insensitive: bool,
+    content_read_strategy: ContentReadStrategy,
+}
+
+const SEARCH_RUNNING: u8 = 0;
+const SEARCH_DEADLINE_EXCEEDED: u8 = 1;
+const SEARCH_ABORTED: u8 = 2;
+
+pub(super) struct SearchControl<'a> {
     abort_signal: &'a AtomicBool,
+    deadline: Option<std::time::Instant>,
+    termination: AtomicU8,
+}
+
+impl<'a> SearchControl<'a> {
+    fn new(options: &GrepSearchOptions, abort_signal: &'a AtomicBool) -> Self {
+        let deadline = (options.time_budget_ms > 0).then(|| {
+            std::time::Instant::now() + std::time::Duration::from_millis(options.time_budget_ms)
+        });
+        Self {
+            abort_signal,
+            deadline,
+            termination: AtomicU8::new(SEARCH_RUNNING),
+        }
+    }
+
+    pub(super) fn check(&self) -> Option<GrepTermination> {
+        if self.abort_signal.load(Ordering::Acquire) {
+            self.termination.store(SEARCH_ABORTED, Ordering::Release);
+            return Some(GrepTermination::Aborted);
+        }
+
+        let termination = self.termination.load(Ordering::Acquire);
+        if termination != SEARCH_RUNNING {
+            return Some(Self::decode(termination));
+        }
+
+        if self
+            .deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            let _ = self.termination.compare_exchange(
+                SEARCH_RUNNING,
+                SEARCH_DEADLINE_EXCEEDED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return Some(Self::decode(self.termination.load(Ordering::Acquire)));
+        }
+
+        None
+    }
+
+    pub(super) fn termination(&self) -> GrepTermination {
+        Self::decode(self.termination.load(Ordering::Acquire))
+    }
+
+    fn decode(value: u8) -> GrepTermination {
+        match value {
+            SEARCH_DEADLINE_EXCEEDED => GrepTermination::DeadlineExceeded,
+            SEARCH_ABORTED => GrepTermination::Aborted,
+            _ => GrepTermination::Complete,
+        }
+    }
+}
+
+pub(super) enum FileGrepOutcome<'a> {
+    Searched(&'a FileItem, Vec<GrepMatch>),
+    Stopped(GrepTermination),
 }
 
 impl GrepContext<'_, '_> {
@@ -677,12 +746,14 @@ pub(crate) fn multi_grep_search<'a>(
     budget: &ContentCacheBudget,
     bigram_index: Option<&BigramFilter>,
     bigram_overlay: Option<&BigramOverlay>,
+    content_read_strategy: ContentReadStrategy,
     abort_signal: &AtomicBool,
     base_path: &Path,
     arena: crate::simd_path::ArenaPtr,
     overflow_arena: crate::simd_path::ArenaPtr,
 ) -> GrepResult<'a> {
     let total_files = files.live_count();
+    let control = SearchControl::new(options, abort_signal);
 
     if patterns.is_empty() || patterns.iter().all(|p| p.is_empty()) {
         return GrepResult::empty(total_files, total_files);
@@ -797,8 +868,9 @@ pub(crate) fn multi_grep_search<'a>(
             overflow_arena,
             prefilter: None, // no memmem prefilter for multi-pattern search
             prefilter_case_insensitive: false,
-            abort_signal,
+            content_read_strategy,
         },
+        &control,
         |file_bytes: &[u8], max_matches: usize| {
             let state = SinkState {
                 file_index: 0,
@@ -896,42 +968,24 @@ pub(super) fn char_indices_to_byte_offsets(
     result
 }
 
-#[tracing::instrument(
-    skip_all,
-    level = Level::DEBUG,
-    fields(prefiltered_count = files_to_search.len())
-)]
 fn perform_grep<'a, F>(
     files_to_search: &[&'a FileItem],
     options: &GrepSearchOptions,
     ctx: &GrepContext<'_, '_>,
+    control: &SearchControl<'_>,
     search_file: F,
 ) -> GrepResult<'a>
 where
     F: Fn(&[u8], usize) -> Vec<GrepMatch> + Sync,
 {
-    let time_budget = if options.time_budget_ms > 0 {
-        Some(std::time::Duration::from_millis(options.time_budget_ms))
-    } else {
-        None
-    };
-
-    let search_start = std::time::Instant::now();
     let page_limit = options.page_limit;
-    let budget_exceeded = AtomicBool::new(false);
-
-    let mut result_files: Vec<&'a FileItem> = Vec::new();
-    let mut all_matches: Vec<GrepMatch> = Vec::new();
-    let mut files_consumed: usize = 0;
+    let mut per_file_results: Vec<(usize, &'a FileItem, Vec<GrepMatch>)> = Vec::new();
+    let mut files_consumed = 0usize;
+    let mut total_files_searched = 0usize;
+    let mut running_matches = 0usize;
     let mut page_filled = false;
+    let mut termination = GrepTermination::Complete;
 
-    // Each chunk is a rayon barrier. A flat small chunk over 500k files = ~7800
-    // barriers; x2 growth makes it logarithmic. But a too-aggressive growth
-    // over-scans: when a page fills mid-chunk, the whole submitted chunk still
-    // runs.
-    //
-    // So only grow when the prefilter is weak (large candidate set);
-    // when bigram cut the set in half, keep fixed small chunks for cheap page-fill termination.
     let base_chunk = rayon::current_num_threads() * 4;
     let prefilter_strong = ctx.total_files > 0 && files_to_search.len() * 2 < ctx.total_files;
     let max_chunk = if prefilter_strong {
@@ -944,126 +998,101 @@ where
     let mut chunk_start = 0;
 
     while chunk_start < files_to_search.len() {
+        let chunk_offset = chunk_start;
         let chunk_end = (chunk_start + chunk_size).min(files_to_search.len());
         let chunk = &files_to_search[chunk_start..chunk_end];
         chunk_start = chunk_end;
         chunk_size = (chunk_size * growth).min(max_chunk);
-        let chunk_offset = files_consumed;
 
-        let chunk_results: Vec<(usize, &'a FileItem, Vec<GrepMatch>)> = chunk
+        let chunk_results: Vec<FileGrepOutcome<'a>> = chunk
             .par_iter()
-            .enumerate()
             .map_init(
-                // tested it out a few times, this is just fine for rayon worker in this specific
-                // case it doesn't reallocate this many times and it is actually faster than using
-                // scoped threads with a predefined local scratch buffers because of spawn cost
                 || (Vec::with_capacity(64 * 1024), MmapSlot::default()),
-                |(buf, mmap_slot), (local_idx, file)| {
-                    // perform all the atomic machinery on every 8th
-                    if local_idx % 8 == 0 {
-                        let mut need_abort = ctx.abort_signal.load(Ordering::Relaxed);
-                        if !need_abort
-                            && let Some(budget) = time_budget
-                            && all_matches.len() > 1
-                            && search_start.elapsed() > budget
-                        {
-                            need_abort = true;
-                        }
-
-                        if need_abort {
-                            budget_exceeded.store(true, Ordering::Relaxed);
-                            return None;
-                        }
+                |(buf, mmap_slot), file| {
+                    if let Some(reason) = control.check() {
+                        return FileGrepOutcome::Stopped(reason);
                     }
 
-                    let content = file.get_content_for_search(
+                    let Some(content) = file.get_content_for_search(
                         buf,
                         mmap_slot,
                         ctx.arena_for_file(file),
                         ctx.base_path,
-                        ctx.budget,
-                    )?;
+                        ContentReadConfig {
+                            budget: ctx.budget,
+                            strategy: ctx.content_read_strategy,
+                            max_file_size: options.max_file_size,
+                        },
+                    ) else {
+                        let _ = control.check();
+                        return FileGrepOutcome::Searched(file, Vec::new());
+                    };
 
-                    // Fast whole-file memmem check before entering the
-                    // grep-searcher machinery. Skips Vec alloc, Searcher
-                    // setup, and line-splitting for files that can't match.
-                    if let Some(pf) = ctx.prefilter {
+                    if let Some(prefilter) = ctx.prefilter {
                         let found = if ctx.prefilter_case_insensitive {
-                            memmem::find(content, pf.needle()).is_some()
+                            memmem::find(content, prefilter.needle()).is_some()
                         } else {
-                            pf.find(content).is_some()
+                            prefilter.find(content).is_some()
                         };
                         if !found {
-                            return None;
+                            let _ = control.check();
+                            return FileGrepOutcome::Searched(file, Vec::new());
                         }
                     }
 
-                    let file_matches = search_file(content, options.max_matches_per_file);
-
-                    if file_matches.is_empty() {
-                        return None;
-                    }
-
-                    Some((chunk_offset + local_idx, *file, file_matches))
+                    let matches = search_file(content, options.max_matches_per_file);
+                    let _ = control.check();
+                    FileGrepOutcome::Searched(file, matches)
                 },
             )
-            .flatten()
             .collect();
 
-        // Every file in the chunk was visited by rayon (matched or not).
-        files_consumed = chunk_offset + chunk.len();
+        total_files_searched += chunk_results
+            .iter()
+            .filter(|result| matches!(result, FileGrepOutcome::Searched(_, _)))
+            .count();
 
-        // Flatten this chunk's results into the accumulator.
-        for (batch_idx, file, file_matches) in chunk_results {
-            let file_result_idx = result_files.len();
-            result_files.push(file);
-
-            for mut m in file_matches {
-                m.file_index = file_result_idx;
-                if options.trim_whitespace {
-                    m.trim_leading_whitespace();
+        for (local_idx, result) in chunk_results.into_iter().enumerate() {
+            match result {
+                FileGrepOutcome::Stopped(reason) => {
+                    termination = reason;
+                    break;
                 }
-                all_matches.push(m);
-            }
-
-            if all_matches.len() >= page_limit {
-                // Tighten files_consumed to the file that tipped us over so
-                // the next page resumes right after it.
-                files_consumed = batch_idx + 1;
-                page_filled = true;
-                break;
+                FileGrepOutcome::Searched(file, file_matches) => {
+                    files_consumed = chunk_offset + local_idx + 1;
+                    if !file_matches.is_empty() {
+                        running_matches += file_matches.len();
+                        per_file_results.push((chunk_offset + local_idx, file, file_matches));
+                    }
+                    if running_matches >= page_limit {
+                        page_filled = true;
+                        break;
+                    }
+                }
             }
         }
 
-        if page_filled || budget_exceeded.load(Ordering::Relaxed) {
+        if page_filled || termination != GrepTermination::Complete {
             break;
         }
     }
 
-    // If no file had any match, we searched the entire slice.
-    if result_files.is_empty() {
-        files_consumed = files_to_search.len();
+    if termination == GrepTermination::Complete {
+        termination = control.termination();
     }
 
-    let has_more = budget_exceeded.load(Ordering::Relaxed)
-        || (page_filled && files_consumed < files_to_search.len());
-
-    let next_file_offset = if has_more {
-        options.file_offset + files_consumed
-    } else {
-        0
-    };
-
-    GrepResult {
-        matches: all_matches,
-        files_with_matches: result_files.len(),
-        files: result_files,
-        total_files_searched: files_consumed,
-        total_files: ctx.total_files,
-        filtered_file_count: ctx.filtered_file_count,
-        next_file_offset,
-        regex_fallback_error: None,
-    }
+    GrepResult::collect(
+        per_file_results,
+        options,
+        GrepProgress {
+            files_to_search_len: files_to_search.len(),
+            files_consumed,
+            total_files_searched,
+            total_files: ctx.total_files,
+            filtered_file_count: ctx.filtered_file_count,
+            termination,
+        },
+    )
 }
 
 /// Single pass prefilter that doesn't involve file reading
@@ -1216,12 +1245,14 @@ pub(crate) fn grep_search<'a>(
     budget: &ContentCacheBudget,
     bigram_index: Option<&BigramFilter>,
     bigram_overlay: Option<&BigramOverlay>,
+    content_read_strategy: ContentReadStrategy,
     abort_signal: &AtomicBool,
     base_path: &Path,
     arena: crate::simd_path::ArenaPtr,
     overflow_arena: crate::simd_path::ArenaPtr,
 ) -> GrepResult<'a> {
     let total_files = files.live_count();
+    let control = SearchControl::new(options, abort_signal);
 
     // Extract the grep text and file constraints from the parsed query.
     // For grep, the search pattern is the original query with constraint tokens
@@ -1337,7 +1368,8 @@ pub(crate) fn grep_search<'a>(
                 filtered_file_count,
                 case_insensitive,
                 budget,
-                abort_signal,
+                content_read_strategy,
+                &control,
                 base_path,
                 arena,
                 overflow_arena,
@@ -1480,8 +1512,9 @@ pub(crate) fn grep_search<'a>(
             overflow_arena,
             prefilter: should_prefilter.then_some(&finder),
             prefilter_case_insensitive: case_insensitive,
-            abort_signal,
+            content_read_strategy,
         },
+        &control,
         |file_bytes: &[u8], max_matches: usize| {
             let state = SinkState {
                 file_index: 0,

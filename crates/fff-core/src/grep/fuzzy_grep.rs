@@ -1,15 +1,16 @@
 use crate::simd_path::ArenaPtr;
-use crate::types::{ContentCacheBudget, FileItem, MmapSlot};
+use crate::types::{
+    ContentCacheBudget, ContentReadConfig, ContentReadStrategy, FileItem, MmapSlot,
+};
 use fff_grep::lines::LineStep;
 use rayon::prelude::*;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::grep::{
-    GrepMatch, GrepSearchOptions, char_indices_to_byte_offsets, classify_definition,
-    truncate_display_bytes,
+    FileGrepOutcome, GrepMatch, GrepSearchOptions, SearchControl, char_indices_to_byte_offsets,
+    classify_definition, truncate_display_bytes,
 };
-use super::utils::{GrepResult, strip_line_terminators};
+use super::utils::{GrepProgress, GrepResult, GrepTermination, strip_line_terminators};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn fuzzy_grep_search<'a>(
@@ -20,7 +21,8 @@ pub(super) fn fuzzy_grep_search<'a>(
     filtered_file_count: usize,
     case_insensitive: bool,
     budget: &ContentCacheBudget,
-    abort_signal: &AtomicBool,
+    content_read_strategy: ContentReadStrategy,
+    control: &SearchControl<'_>,
     base_path: &Path,
     arena: ArenaPtr,
     overflow_arena: ArenaPtr,
@@ -101,13 +103,6 @@ pub(super) fn fuzzy_grep_search<'a>(
     };
     let min_chars_required = unique_count.saturating_sub(max_typos);
 
-    let time_budget = if options.time_budget_ms > 0 {
-        Some(std::time::Duration::from_millis(options.time_budget_ms))
-    } else {
-        None
-    };
-    let search_start = std::time::Instant::now();
-    let budget_exceeded = AtomicBool::new(false);
     let max_matches_per_file = options.max_matches_per_file;
 
     // for fuzzy match we need a bit smarter chunking as the amount of work we have to perform is
@@ -130,6 +125,10 @@ pub(super) fn fuzzy_grep_search<'a>(
     let mut chunk_start = 0;
     let mut running_matches = 0usize;
     let mut per_file_results: Vec<(usize, &'a FileItem, Vec<GrepMatch>)> = Vec::new();
+    let mut files_consumed = 0usize;
+    let mut total_files_searched = 0usize;
+    let mut termination = GrepTermination::Complete;
+    let mut page_filled = false;
 
     while chunk_start < files_to_search.len() {
         let chunk_end = (chunk_start + chunk_size).min(files_to_search.len());
@@ -141,9 +140,8 @@ pub(super) fn fuzzy_grep_search<'a>(
         // Parallel phase with `map_init`: each rayon worker thread clones the
         // matcher once and gets a reusable read buffer + mmap slot. Buffer holds
         // small files, slot holds fresh mmap for cache-miss files ≥ FRESH_MMAP_THRESHOLD.
-        let chunk_results: Vec<(usize, &'a FileItem, Vec<GrepMatch>)> = chunk
+        let chunk_results: Vec<FileGrepOutcome<'a>> = chunk
             .par_iter()
-            .enumerate()
             .map_init(
                 || {
                     (
@@ -152,17 +150,9 @@ pub(super) fn fuzzy_grep_search<'a>(
                         MmapSlot::default(),
                     )
                 },
-                |(matcher, buf, mmap_slot), (local_idx, file)| {
-                    if abort_signal.load(Ordering::Relaxed) {
-                        budget_exceeded.store(true, Ordering::Relaxed);
-                        return None;
-                    }
-
-                    if let Some(budget) = time_budget
-                        && search_start.elapsed() > budget
-                    {
-                        budget_exceeded.store(true, Ordering::Relaxed);
-                        return None;
+                |(matcher, buf, mmap_slot), file| {
+                    if let Some(reason) = control.check() {
+                        return FileGrepOutcome::Stopped(reason);
                     }
 
                     let file_arena = if file.is_overflow() {
@@ -171,8 +161,20 @@ pub(super) fn fuzzy_grep_search<'a>(
                         arena
                     };
 
-                    let file_bytes =
-                        file.get_content_for_search(buf, mmap_slot, file_arena, base_path, budget)?;
+                    let Some(file_bytes) = file.get_content_for_search(
+                        buf,
+                        mmap_slot,
+                        file_arena,
+                        base_path,
+                        ContentReadConfig {
+                            budget,
+                            strategy: content_read_strategy,
+                            max_file_size: options.max_file_size,
+                        },
+                    ) else {
+                        let _ = control.check();
+                        return FileGrepOutcome::Searched(file, Vec::new());
+                    };
 
                     if min_chars_required > 0 {
                         let mut chars_found = 0usize;
@@ -185,7 +187,8 @@ pub(super) fn fuzzy_grep_search<'a>(
                             }
                         }
                         if chars_found < min_chars_required {
-                            return None;
+                            let _ = control.check();
+                            return FileGrepOutcome::Searched(file, Vec::new());
                         }
                     }
 
@@ -222,7 +225,8 @@ pub(super) fn fuzzy_grep_search<'a>(
                     }
 
                     if file_lines.is_empty() {
-                        return None;
+                        let _ = control.check();
+                        return FileGrepOutcome::Searched(file, Vec::new());
                     }
 
                     // Single-pass: score + indices in one Smith-Waterman run per line (not parallel)
@@ -328,31 +332,60 @@ pub(super) fn fuzzy_grep_search<'a>(
                     }
 
                     if file_matches.is_empty() {
-                        return None;
+                        let _ = control.check();
+                        return FileGrepOutcome::Searched(file, Vec::new());
                     }
 
-                    Some((chunk_offset + local_idx, *file, file_matches))
+                    let _ = control.check();
+                    FileGrepOutcome::Searched(file, file_matches)
                 },
             )
-            .flatten()
             .collect();
 
-        for result in chunk_results {
-            running_matches += result.2.len();
-            per_file_results.push(result);
+        total_files_searched += chunk_results
+            .iter()
+            .filter(|result| matches!(result, FileGrepOutcome::Searched(_, _)))
+            .count();
+
+        for (local_idx, result) in chunk_results.into_iter().enumerate() {
+            match result {
+                FileGrepOutcome::Stopped(reason) => {
+                    termination = reason;
+                    break;
+                }
+                FileGrepOutcome::Searched(file, file_matches) => {
+                    files_consumed = chunk_offset + local_idx + 1;
+                    if !file_matches.is_empty() {
+                        running_matches += file_matches.len();
+                        per_file_results.push((chunk_offset + local_idx, file, file_matches));
+                    }
+                    if running_matches >= page_limit {
+                        page_filled = true;
+                        break;
+                    }
+                }
+            }
         }
 
-        if running_matches >= page_limit || budget_exceeded.load(Ordering::Relaxed) {
+        if page_filled || termination != GrepTermination::Complete {
             break;
         }
     }
 
+    if termination == GrepTermination::Complete {
+        termination = control.termination();
+    }
+
     GrepResult::collect(
         per_file_results,
-        files_to_search.len(),
         options,
-        total_files,
-        filtered_file_count,
-        budget_exceeded.load(Ordering::Relaxed),
+        GrepProgress {
+            files_to_search_len: files_to_search.len(),
+            files_consumed,
+            total_files_searched,
+            total_files,
+            filtered_file_count,
+            termination,
+        },
     )
 }

@@ -7,7 +7,7 @@ use crate::types::FileItem;
 use crate::walk::{WalkIgnoreRules, WalkOutput};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use zlob::walk::{WalkBuilder, WalkFlags, WalkMetadata, WalkState};
 
 const PROGRESS_STEP: usize = 13;
@@ -19,6 +19,7 @@ pub(crate) fn walk_collect_files(
     follow_symlinks: bool,
     threads: usize,
     synced_files_count: &Arc<AtomicUsize>,
+    cancelled: &AtomicBool,
 ) -> crate::Result<WalkOutput> {
     // gitignore on; skip hidden on non-git roots (so `~/` doesn't recurse into
     // ~/.cache, ~/.config, etc.); optionally follow symlinks.
@@ -51,6 +52,10 @@ pub(crate) fn walk_collect_files(
     let pairs = parking_lot::Mutex::new(Vec::<(FileItem, String)>::new());
 
     let outcome = match builder.run(|entry| {
+        if cancelled.load(Ordering::Acquire) {
+            return WalkState::Quit;
+        }
+
         if !entry.is_file() {
             return WalkState::Continue;
         }
@@ -92,6 +97,10 @@ pub(crate) fn walk_collect_files(
             return Err(crate::Error::WalkFailed(format!("{e:?}")));
         }
     };
+
+    if cancelled.load(Ordering::Acquire) {
+        return Err(crate::Error::Cancelled);
+    }
 
     let pairs = pairs.into_inner();
     // Always report the exact final total regardless of the last step.

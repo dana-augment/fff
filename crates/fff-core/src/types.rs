@@ -705,40 +705,39 @@ impl FileItem {
         #[cfg_attr(target_os = "windows", allow(unused_variables))] mmap_slot: &'a mut MmapSlot,
         arena: ArenaPtr,
         base_path: &Path,
-        budget: &ContentCacheBudget,
+        config: ContentReadConfig<'_>,
     ) -> Option<&'a [u8]> {
         #[cfg(not(target_os = "windows"))]
+        if config.strategy == ContentReadStrategy::Mmap
+            && let Some(cached) = self.get_cached_content(arena, base_path, config.budget)
         {
-            // Fast path: persistent cache hit (zero-copy). Safe here because
-            // grep callers hold the picker read lock for the lifetime of the
-            // returned slice — see [`Self::get_cached_content`] safety note.
-            if let Some(cached) = self.get_cached_content(arena, base_path, budget) {
-                return Some(cached);
-            }
+            return Some(cached);
         }
 
-        let max_file_size = budget.max_file_size;
-        if self.is_binary() || self.size == 0 || self.size > max_file_size {
+        if self.is_binary() || self.size == 0 || self.size > config.max_file_size {
             return None;
         }
 
         let abs = self.absolute_path(arena, base_path);
 
         #[cfg(not(target_os = "windows"))]
-        if self.size >= FRESH_MMAP_THRESHOLD {
+        if config.strategy == ContentReadStrategy::Mmap && self.size >= FRESH_MMAP_THRESHOLD {
             let file = std::fs::File::open(&abs).ok()?;
             let mmap = unsafe { memmap2::Mmap::map(&file) }.ok()?;
             let stored = mmap_slot.insert(mmap);
             return Some(&stored[..]);
-        } else {
-            let _ = (mmap_slot, arena);
         }
 
-        let len = self.size as usize;
-        buf.resize(len, 0);
+        let file = std::fs::File::open(&abs).ok()?;
+        buf.clear();
+        buf.reserve(self.size.min(config.max_file_size) as usize);
+        file.take(config.max_file_size.saturating_add(1))
+            .read_to_end(buf)
+            .ok()?;
+        if buf.len() as u64 > config.max_file_size {
+            return None;
+        }
 
-        let mut file = std::fs::File::open(&abs).ok()?;
-        file.read_exact(buf).ok()?;
         Some(buf.as_slice())
     }
 }
@@ -869,6 +868,21 @@ impl Default for MixedItemRef<'_> {
         // Should never be used, exists only for Default derive on MixedSearchResult
         unreachable!("MixedItemRef::default should not be called")
     }
+}
+
+pub(crate) struct ContentReadConfig<'a> {
+    pub(crate) budget: &'a ContentCacheBudget,
+    pub(crate) strategy: ContentReadStrategy,
+    pub(crate) max_file_size: u64,
+}
+
+/// How grep obtains file contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentReadStrategy {
+    /// Read through owned buffers and never create persistent or transient mmaps.
+    Buffered,
+    /// Prefer persistent cache mmaps and use transient mmaps for large cache misses.
+    Mmap,
 }
 
 #[derive(Debug)]

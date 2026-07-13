@@ -7,6 +7,7 @@ use crate::error::Error;
 use crate::file_picker::FilePicker;
 use crate::frecency::FrecencyTracker;
 use crate::git::GitStatusCache;
+use crate::lifecycle::{FilePickerStatus, ScanState, WatcherState};
 use crate::query_tracker::QueryTracker;
 use crate::scan::ScanJob;
 use git2::Repository;
@@ -39,8 +40,6 @@ fn wait_for_git_index_lock_release(git_root: &Path) {
     }
 }
 
-/// Poll `done` every 10ms until it returns `true`, or until `timeout` elapses.
-/// Returns `true` if the condition was met, `false` on timeout.
 fn poll_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while !done() {
@@ -141,53 +140,60 @@ impl SharedFilePicker {
     /// Block until the background filesystem scan finishes.
     /// Returns `true` if scan completed, `false` on timeout.
     pub fn wait_for_scan(&self, timeout: Duration) -> bool {
-        let signal = {
+        let scanning = {
             let guard = self.0.picker.read();
             match &*guard {
                 Some(picker) => Arc::clone(&picker.signals.scanning),
                 None => return true,
             }
         };
-
         poll_until(timeout, || {
-            !signal.load(std::sync::atomic::Ordering::Acquire)
+            !scanning.load(std::sync::atomic::Ordering::Acquire)
         })
+    }
+
+    /// Wait for the latest scan and return its terminal outcome.
+    pub fn wait_for_scan_outcome(&self, timeout: Duration) -> Option<ScanState> {
+        let monitor = {
+            let guard = self.0.picker.read();
+            match &*guard {
+                Some(picker) => picker.signals.lifecycle.clone(),
+                None => return Some(ScanState::Stopped),
+            }
+        };
+        monitor.wait_for_scan(timeout)
     }
 
     /// Block until the background file watcher is ready.
     /// Returns `true` if watcher ready, `false` on timeout.
     pub fn wait_for_watcher(&self, timeout: Duration) -> bool {
-        let watch_ready_signal = {
+        matches!(
+            self.wait_for_watcher_outcome(timeout),
+            Some(WatcherState::Ready | WatcherState::Disabled)
+        )
+    }
+
+    /// Wait for watcher installation and return its terminal outcome.
+    pub fn wait_for_watcher_outcome(&self, timeout: Duration) -> Option<WatcherState> {
+        let monitor = {
             let guard = self.0.picker.read();
             match &*guard {
-                Some(picker) => Arc::clone(&picker.signals.watcher_ready),
-                None => return true,
+                Some(picker) => picker.signals.lifecycle.clone(),
+                None => return Some(WatcherState::Stopped),
             }
         };
-
-        poll_until(timeout, || {
-            watch_ready_signal.load(std::sync::atomic::Ordering::Acquire)
-        })
+        monitor.wait_for_watcher(timeout)
     }
 
     /// Blocks until both the filesystem walk and post-scan indexing are done.
     /// Returns true once scanning=false AND post_scan_indexing_active=false.
     pub fn wait_for_indexing_complete(&self, timeout: Duration) -> bool {
-        let (scanning, post_scan_active) = {
-            let guard = self.0.picker.read();
-            match &*guard {
-                Some(picker) => (
-                    Arc::clone(&picker.signals.scanning),
-                    Arc::clone(&picker.signals.post_scan_indexing_active),
-                ),
-                None => return true,
-            }
-        };
+        self.wait_for_scan_outcome(timeout).is_some()
+    }
 
-        poll_until(timeout, || {
-            !scanning.load(std::sync::atomic::Ordering::Acquire)
-                && !post_scan_active.load(std::sync::atomic::Ordering::Acquire)
-        })
+    /// Return the latest scan and watcher outcomes.
+    pub fn status(&self) -> Option<FilePickerStatus> {
+        self.0.picker.read().as_ref().map(FilePicker::status)
     }
 
     /// Trigger a full filesystem rescan without blocking the caller.

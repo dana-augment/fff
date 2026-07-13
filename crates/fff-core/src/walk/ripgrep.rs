@@ -6,7 +6,7 @@ use ignore::WalkBuilder;
 use std::path::Path;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 #[tracing::instrument(skip_all, name = "ripgrep walker", level = "info")]
@@ -16,6 +16,7 @@ pub(crate) fn walk_collect_files(
     follow_symlinks: bool,
     threads: usize,
     synced_files_count: &Arc<AtomicUsize>,
+    cancelled: &AtomicBool,
 ) -> crate::Result<WalkOutput> {
     let mut walk_builder = WalkBuilder::new(base_path);
     walk_builder
@@ -41,6 +42,10 @@ pub(crate) fn walk_collect_files(
         let base_path = base_path.to_path_buf();
 
         Box::new(move |result| {
+            if cancelled.load(Ordering::Acquire) {
+                return ignore::WalkState::Quit;
+            }
+
             let Ok(entry) = result else {
                 return ignore::WalkState::Continue;
             };
@@ -64,6 +69,10 @@ pub(crate) fn walk_collect_files(
             ignore::WalkState::Continue
         })
     });
+
+    if cancelled.load(Ordering::Acquire) {
+        return Err(crate::Error::Cancelled);
+    }
 
     Ok(WalkOutput {
         pairs: pairs.into_inner(),

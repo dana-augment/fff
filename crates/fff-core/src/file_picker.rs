@@ -38,6 +38,7 @@ use crate::error::Error;
 use crate::frecency::FrecencyTracker;
 use crate::git::GitStatusCache;
 use crate::grep::{GrepResult, GrepSearchOptions, grep_search, multi_grep_search};
+use crate::lifecycle::{FilePickerLifecycle, FilePickerStatus};
 use crate::query_tracker::QueryTracker;
 use crate::scan::{ScanConfig, ScanJob, ScanSignals};
 use crate::score::fuzzy_match_and_score_files;
@@ -45,8 +46,8 @@ use crate::shared::{SharedFilePicker, SharedFrecency};
 use crate::simd_path::ArenaPtr;
 use crate::stable_vec::StableVec;
 use crate::types::{
-    ContentCacheBudget, DirItem, DirSearchResult, FileItem, MixedItemRef, MixedSearchResult,
-    PaginationArgs, Score, ScoringContext, SearchResult,
+    ContentCacheBudget, ContentReadStrategy, DirItem, DirSearchResult, FileItem, MixedItemRef,
+    MixedSearchResult, PaginationArgs, Score, ScoringContext, SearchResult,
 };
 use fff_query_parser::FFFQuery;
 use git2::{Repository, Status};
@@ -492,6 +493,7 @@ pub struct FilePicker {
     has_explicit_cache_budget: bool,
     scanned_files_count: Arc<AtomicUsize>,
     enable_mmap_cache: bool,
+    content_read_strategy: ContentReadStrategy,
     enable_content_indexing: bool,
     watch: bool,
     follow_symlinks: bool,
@@ -549,7 +551,22 @@ impl FilePicker {
     }
 
     pub fn has_mmap_cache(&self) -> bool {
-        self.enable_mmap_cache
+        self.enable_mmap_cache && self.content_read_strategy == ContentReadStrategy::Mmap
+    }
+
+    /// Return the strategy grep uses to read file contents.
+    pub fn content_read_strategy(&self) -> ContentReadStrategy {
+        self.content_read_strategy
+    }
+
+    /// Select buffered reads or mmap-backed reads for subsequent grep calls.
+    pub fn set_content_read_strategy(&mut self, strategy: ContentReadStrategy) {
+        self.content_read_strategy = strategy;
+    }
+
+    /// Return the latest scan and watcher outcomes.
+    pub fn status(&self) -> FilePickerStatus {
+        self.signals.lifecycle.status()
     }
 
     pub fn has_content_indexing(&self) -> bool {
@@ -742,6 +759,14 @@ impl FilePicker {
     /// Always prefer new_with_shared_state for the consumer application, use this only if you know
     /// what you are doing. This won't spawn the backgraound watcher and won't walk the file tree.
     pub fn new(options: FilePickerOptions) -> Result<Self, Error> {
+        Self::new_with_content_read_strategy(options, ContentReadStrategy::Mmap)
+    }
+
+    /// Create a picker with an explicit grep content-read strategy.
+    pub fn new_with_content_read_strategy(
+        options: FilePickerOptions,
+        content_read_strategy: ContentReadStrategy,
+    ) -> Result<Self, Error> {
         let path = PathBuf::from(&options.base_path);
         if !path.exists() {
             error!("Base path does not exist: {}", options.base_path);
@@ -758,29 +783,30 @@ impl FilePicker {
             return Err(Error::FilesystemRoot(path));
         }
 
-        // Windows-only: canonicalize with so the base path does NOT
-        // have the `\\?\` UNC prefix that `std::fs::canonicalize` adds.
-        // libgit2's `repo.workdir()`
+        // Avoid the `\\?\` prefix that std canonicalization adds on Windows.
         #[cfg(windows)]
         let path = crate::path_utils::canonicalize(&path).unwrap_or(path);
 
         let has_explicit_budget = options.cache_budget.is_some();
         let initial_budget = options.cache_budget.unwrap_or_default();
-
         let trace_id = crate::log::generate_trace_id();
         let trace_span = crate::log::trace_span(&trace_id, "picker");
+        let signals = ScanSignals::default();
+        let git_status_worker =
+            crate::git_status_worker::GitStatusWorker::new(signals.lifecycle.clone());
 
         Ok(FilePicker {
             background_watcher: None,
-            git_status_worker: crate::git_status_worker::GitStatusWorker::new(),
+            git_status_worker,
             base_path: path,
             cache_budget: Arc::new(initial_budget),
             has_explicit_cache_budget: has_explicit_budget,
-            signals: crate::scan::ScanSignals::default(),
+            signals,
             mode: options.mode,
             scanned_files_count: Arc::new(AtomicUsize::new(0)),
             sync_data: FileSync::new(),
             enable_mmap_cache: options.enable_mmap_cache,
+            content_read_strategy,
             enable_content_indexing: options.enable_content_indexing,
             watch: options.watch,
             follow_symlinks: options.follow_symlinks,
@@ -798,43 +824,88 @@ impl FilePicker {
         shared_frecency: SharedFrecency,
         options: FilePickerOptions,
     ) -> Result<(), Error> {
-        let picker = Self::new(options)?;
+        Self::start_shared(
+            shared_picker,
+            shared_frecency,
+            options,
+            ContentReadStrategy::Mmap,
+        )
+        .map(drop)
+    }
+
+    /// Start background indexing with an explicit grep content-read strategy.
+    pub fn new_with_shared_state_and_content_read_strategy(
+        shared_picker: SharedFilePicker,
+        shared_frecency: SharedFrecency,
+        options: FilePickerOptions,
+        content_read_strategy: ContentReadStrategy,
+    ) -> Result<(), Error> {
+        Self::start_shared(
+            shared_picker,
+            shared_frecency,
+            options,
+            content_read_strategy,
+        )
+        .map(drop)
+    }
+
+    /// Start a picker and return an owned shutdown and observability handle.
+    pub fn start_with_lifecycle(
+        shared_picker: SharedFilePicker,
+        shared_frecency: SharedFrecency,
+        options: FilePickerOptions,
+        content_read_strategy: ContentReadStrategy,
+    ) -> Result<FilePickerLifecycle, Error> {
+        let lifecycle_picker = shared_picker.clone();
+        let (signals, git_status_worker) = Self::start_shared(
+            shared_picker,
+            shared_frecency,
+            options,
+            content_read_strategy,
+        )?;
+
+        Ok(FilePickerLifecycle::new(
+            lifecycle_picker,
+            Arc::clone(&signals.cancelled),
+            signals.lifecycle,
+            git_status_worker,
+        ))
+    }
+
+    fn start_shared(
+        shared_picker: SharedFilePicker,
+        shared_frecency: SharedFrecency,
+        options: FilePickerOptions,
+        content_read_strategy: ContentReadStrategy,
+    ) -> Result<(ScanSignals, Arc<crate::git_status_worker::GitStatusWorker>), Error> {
+        let picker = Self::new_with_content_read_strategy(options, content_read_strategy)?;
 
         info!(
-            "Spawning background threads: base_path={}, warmup={}, content_indexing={}, mode={:?}",
+            "Spawning background work: base_path={}, content_read={:?}, content_indexing={}, mode={:?}",
             picker.base_path.display(),
-            picker.enable_mmap_cache,
+            picker.content_read_strategy,
             picker.enable_content_indexing,
             picker.mode,
         );
 
-        let warmup = picker.enable_mmap_cache;
+        let warmup = picker.has_mmap_cache();
         let content_indexing = picker.enable_content_indexing;
         let watch = picker.watch;
         let mode = picker.mode;
         let follow_symlinks = picker.follow_symlinks;
         let enable_fs_root_scanning = picker.enable_fs_root_scanning;
         let enable_home_dir_scanning = picker.enable_home_dir_scanning;
-
         let signals = picker.scan_signals();
+        let git_status_worker = Arc::clone(&picker.git_status_worker);
         let scanned_files_counter = picker.scanned_files_counter();
         let path = picker.base_path.clone();
         let trace_span = picker.trace_span.clone();
 
-        // Pre-arm `scanning` BEFORE publishing the new picker. `ScanJob::spawn`
-        // also sets it, but that runs after this function returns; consumers
-        // (e.g. lua `wait_for_initial_scan` after `restart_index_in_path`)
-        // that grab the signal Arc between publish and spawn would otherwise
-        // observe scanning=false and skip the wait, racing the walker. The
-        // race is wide on Windows CI where notify is slow.
-        signals
-            .scanning
-            .store(true, std::sync::atomic::Ordering::Release);
+        signals.scanning.store(true, Ordering::Release);
 
         {
             let mut guard = shared_picker.write()?;
             *guard = Some(picker);
-            // dropping old picker flips its `cancelled` flag → bg threads exit cleanly
         }
 
         ScanJob::new_initial(
@@ -842,7 +913,7 @@ impl FilePicker {
             shared_frecency,
             path,
             mode,
-            signals,
+            signals.clone(),
             scanned_files_counter,
             trace_span,
             ScanConfig {
@@ -858,7 +929,7 @@ impl FilePicker {
         )
         .spawn();
 
-        Ok(())
+        Ok((signals, git_status_worker))
     }
 
     /// Synchronous filesystem scan — populates `self` with indexed files.
@@ -870,48 +941,61 @@ impl FilePicker {
     /// // picker.get_files() is now populated
     /// ```
     pub fn collect_files(&mut self) -> Result<(), Error> {
-        self.signals.scanning.store(true, Ordering::Relaxed);
+        self.signals.lifecycle.scan_started(false, false);
+        self.signals.active_scan_jobs.fetch_add(1, Ordering::AcqRel);
+        self.signals.scanning.store(true, Ordering::Release);
         self.scanned_files_count.store(0, Ordering::Relaxed);
 
-        let git_workdir = FileSync::discover_git_workdir(&self.base_path);
-        let git_handle = git_workdir.clone().map(FileSync::spawn_git_status);
+        let result = (|| {
+            let git_workdir = FileSync::discover_git_workdir(&self.base_path);
+            let git_handle = git_workdir.clone().map(FileSync::spawn_git_status);
+            let empty_frecency = SharedFrecency::default();
+            let sync = FileSync::walk_filesystem(
+                &self.base_path,
+                git_workdir,
+                &self.scanned_files_count,
+                &empty_frecency,
+                self.mode,
+                self.follow_symlinks,
+                &self.signals.cancelled,
+            )?;
 
-        let empty_frecency = SharedFrecency::default();
-        let sync = FileSync::walk_filesystem(
-            &self.base_path,
-            git_workdir,
-            &self.scanned_files_count,
-            &empty_frecency,
-            self.mode,
-            self.follow_symlinks,
-        )?;
+            self.sync_data = sync;
 
-        self.sync_data = sync;
-
-        if !self.has_explicit_cache_budget {
-            let file_count = self.sync_data.files().len();
-            self.cache_budget = Arc::new(ContentCacheBudget::new_for_repo(file_count));
-        } else {
-            self.cache_budget.reset();
-        }
-
-        if let Some(handle) = git_handle
-            && let Ok(Some(git_cache)) = handle.join()
-        {
-            let mut path_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
-
-            let arena = self.arena_base_ptr();
-            for file in self.sync_data.files.iter_mut() {
-                file.git_status = git_cache.lookup_status(file.write_absolute_path(
-                    arena,
-                    &self.base_path,
-                    &mut path_buf,
-                ));
+            if !self.has_explicit_cache_budget {
+                let file_count = self.sync_data.files().len();
+                self.cache_budget = Arc::new(ContentCacheBudget::new_for_repo(file_count));
+            } else {
+                self.cache_budget.reset();
             }
-        }
 
-        self.signals.scanning.store(false, Ordering::Relaxed);
-        Ok(())
+            if let Some(handle) = git_handle
+                && let Ok(Some(git_cache)) = handle.join()
+            {
+                let mut path_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
+                let arena = self.arena_base_ptr();
+                for file in self.sync_data.files.iter_mut() {
+                    file.git_status = git_cache.lookup_status(file.write_absolute_path(
+                        arena,
+                        &self.base_path,
+                        &mut path_buf,
+                    ));
+                }
+            }
+
+            Ok(())
+        })();
+
+        if self.signals.active_scan_jobs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.signals.scanning.store(false, Ordering::Release);
+        }
+        let completion = match &result {
+            Ok(()) => crate::lifecycle::ScanCompletion::Ready,
+            Err(Error::Cancelled) => crate::lifecycle::ScanCompletion::Cancelled,
+            Err(error) => crate::lifecycle::ScanCompletion::Failed(error.to_string()),
+        };
+        self.signals.lifecycle.scan_finished(completion, false);
+        result
     }
 
     /// Perform fuzzy search on files with a pre-parsed query.
@@ -1247,6 +1331,7 @@ impl FilePicker {
                 self.cache_budget(),
                 self.sync_data.bigram_index.as_deref(),
                 overlay_guard.as_deref(),
+                self.content_read_strategy,
                 cancel,
                 &self.base_path,
                 arena,
@@ -1279,6 +1364,7 @@ impl FilePicker {
                 self.cache_budget(),
                 self.sync_data.bigram_index.as_deref(),
                 overlay_guard.as_deref(),
+                self.content_read_strategy,
                 cancel,
                 &self.base_path,
                 arena,
@@ -1292,12 +1378,15 @@ impl FilePicker {
         let scanned_count = self.scanned_files_count.load(Ordering::Relaxed);
         let is_scanning = self.signals.scanning.load(Ordering::Relaxed);
 
+        let status = self.status();
         ScanProgress {
             scanned_files_count: scanned_count,
             is_scanning,
-            is_watcher_ready: self.signals.watcher_ready.load(Ordering::Relaxed),
+            is_watcher_ready: matches!(status.watcher, crate::lifecycle::WatcherState::Ready),
             is_warmup_complete: !self.enable_content_indexing
                 || self.sync_data.bigram_index.is_some(),
+            scan_state: status.scan,
+            watcher_state: status.watcher,
         }
     }
 
@@ -1640,6 +1729,8 @@ impl FilePicker {
     /// Use this to prevent any substantial background threads from acquiring the locks
     pub fn cancel(&self) {
         self.signals.cancelled.store(true, Ordering::Release);
+        self.signals.lifecycle.request_shutdown();
+        self.git_status_worker.signal_shutdown();
     }
 
     /// Stop the background filesystem watcher. Non-blocking.
@@ -1718,11 +1809,8 @@ fn canonical_relative_path(path: &Path, base: &Path) -> Option<String> {
 
 impl Drop for FilePicker {
     fn drop(&mut self) {
-        // Cancel any in-flight ScanJob bound to this picker's signals so
-        // it cannot mutate the replacement picker after a swap.
         self.signals.cancelled.store(true, Ordering::Release);
-        // Wake the git-status consumer so it exits; never joined (it takes
-        // the picker write lock, a blocking join here could deadlock).
+        self.signals.lifecycle.request_shutdown();
         self.git_status_worker.signal_shutdown();
     }
 }
@@ -1785,6 +1873,8 @@ pub struct ScanProgress {
     pub is_scanning: bool,
     pub is_watcher_ready: bool,
     pub is_warmup_complete: bool,
+    pub scan_state: crate::lifecycle::ScanState,
+    pub watcher_state: crate::lifecycle::WatcherState,
 }
 
 impl FileSync {
@@ -1822,7 +1912,12 @@ impl FileSync {
         shared_frecency: &SharedFrecency,
         mode: FFFMode,
         follow_symlinks: bool,
+        cancelled: &AtomicBool,
     ) -> Result<FileSync, Error> {
+        if !base_path.exists() {
+            return Err(Error::InvalidPath(base_path.to_path_buf()));
+        }
+
         let scan_start = std::time::Instant::now();
         info!("SCAN: Starting filesystem walk and git status (async)");
 
@@ -1836,6 +1931,7 @@ impl FileSync {
             follow_symlinks,
             bg_threads,
             synced_files_count,
+            cancelled,
         )?;
         let ignore_rules = walk_output.ignore_rules.take().map(Arc::new);
         let mut pairs = walk_output.pairs;

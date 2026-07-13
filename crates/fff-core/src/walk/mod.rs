@@ -72,7 +72,7 @@ mod tests {
     use super::walk_collect_files;
     use std::fs;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     // Backend-agnostic parity check: both the zlob and ripgrep walkers must
     // respect .gitignore, skip hidden files in a git repo, and surface the
@@ -91,7 +91,8 @@ mod tests {
         fs::write(root.join("target/out.bin"), "bin").unwrap();
 
         let counter = Arc::new(AtomicUsize::new(0));
-        let out = walk_collect_files(root, true, false, 1, &counter).unwrap();
+        let out =
+            walk_collect_files(root, true, false, 1, &counter, &AtomicBool::new(false)).unwrap();
 
         let mut names: Vec<String> = out.pairs.into_iter().map(|(_, rel)| rel).collect();
         names.sort();
@@ -115,11 +116,46 @@ mod tests {
         fs::write(root.join("index.js"), "x").unwrap();
 
         let counter = Arc::new(AtomicUsize::new(0));
-        let out = walk_collect_files(root, false, false, 1, &counter).unwrap();
+        let out =
+            walk_collect_files(root, false, false, 1, &counter, &AtomicBool::new(false)).unwrap();
         let names: Vec<String> = out.pairs.into_iter().map(|(_, rel)| rel).collect();
 
         assert!(names.iter().any(|n| n.ends_with("index.js")));
         assert!(!names.iter().any(|n| n.contains("node_modules")));
+    }
+
+    #[test]
+    fn cancellation_stops_an_active_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let total_files = 20_000usize;
+        for index in 0..total_files {
+            let subdir = dir.path().join(format!("d{:03}", index / 100));
+            fs::create_dir_all(&subdir).unwrap();
+            fs::write(subdir.join(format!("f{index}.txt")), b"x").unwrap();
+        }
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let root = dir.path().to_path_buf();
+        let worker_counter = Arc::clone(&counter);
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker = std::thread::spawn(move || {
+            walk_collect_files(&root, false, false, 4, &worker_counter, &worker_cancelled)
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while counter.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(counter.load(Ordering::Acquire) > 0, "walk never started");
+        cancelled.store(true, Ordering::Release);
+
+        let result = worker.join().unwrap();
+        assert!(matches!(result, Err(crate::Error::Cancelled)));
+        assert!(
+            counter.load(Ordering::Relaxed) < total_files,
+            "cancellation arrived only after the full walk"
+        );
     }
 
     // Only the zlob backend surfaces reusable ignore rules; they must match
@@ -136,7 +172,8 @@ mod tests {
         fs::write(root.join("Cargo.toml"), "x").unwrap();
 
         let counter = Arc::new(AtomicUsize::new(0));
-        let out = walk_collect_files(root, true, false, 1, &counter).unwrap();
+        let out =
+            walk_collect_files(root, true, false, 1, &counter, &AtomicBool::new(false)).unwrap();
 
         let rules = out.ignore_rules.expect("zlob surfaces ignore rules");
         assert!(rules.is_ignored(Path::new("target/")));
