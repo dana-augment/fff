@@ -1,10 +1,13 @@
 use std::fs;
+use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::TempDir;
 
-use fff_search::FilePickerOptions;
 use fff_search::file_picker::FilePicker;
-use fff_search::grep::{GrepMode, GrepSearchOptions, parse_grep_query};
+use fff_search::grep::{GrepMode, GrepSearchOptions, GrepTermination, parse_grep_query};
+use fff_search::{ContentReadStrategy, FilePickerOptions};
 
 /// Build a batch of test files and return a FilePicker with them indexed.
 fn create_picker(base: &Path, specs: &[(&str, &str)]) -> FilePicker {
@@ -280,19 +283,35 @@ fn plain_text_binary_files_are_skipped() {
         .expect("git init failed");
 
     // Use a known binary extension so the picker's scan-time heuristic marks
-    // it as binary without needing mutable post-hoc access.
+    // it as binary without needing mutable post-hoc access. The local whitelist
+    // keeps this deterministic when a parent/global ignore excludes images.
+    fs::write(tmp.path().join(".ignore"), "!binary.png\n").unwrap();
     fs::write(tmp.path().join("binary.png"), &bin_content).unwrap();
 
     // create_picker writes text.txt and then scans the directory, picking up
     // both binary.png (already on disk) and text.txt.
     let picker = create_picker(tmp.path(), &[("text.txt", "match this text\n")]);
 
+    assert!(tmp.path().join("binary.png").exists());
+    assert!(
+        picker.git_root().is_some(),
+        "temporary repository was not detected"
+    );
+
     // binary.png should have been auto-detected as binary by extension heuristic
     let has_binary = picker
         .get_files()
         .iter()
         .any(|f| f.relative_path(&picker).contains("binary.png") && f.is_binary());
-    assert!(has_binary, "binary.png should be detected as binary");
+    assert!(
+        has_binary,
+        "binary.png should be detected as binary: {:?}",
+        picker
+            .get_files()
+            .iter()
+            .map(|file| (file.relative_path(&picker), file.is_binary()))
+            .collect::<Vec<_>>()
+    );
 
     let parsed = parse_grep_query("match this text");
     let result = picker.grep(&parsed, &plain_opts());
@@ -1834,4 +1853,162 @@ fn plain_text_smart_case_finds_uppercase_content_with_lowercase_query() {
         1,
         "lowercase query should case-insensitively match 'VFIO-KVM'"
     );
+}
+
+#[test]
+fn zero_match_search_honors_deadline_and_reports_resume_offset() {
+    let tmp = TempDir::new().unwrap();
+    for index in 0..4_000 {
+        fs::write(
+            tmp.path().join(format!("file_{index:04}.txt")),
+            "haystack content without the requested token\n".repeat(32),
+        )
+        .unwrap();
+    }
+    let picker = create_picker(tmp.path(), &[]);
+    let mut options = plain_opts();
+    options.time_budget_ms = 1;
+    options.page_limit = usize::MAX;
+
+    let result = picker.grep(&parse_grep_query("definitely_absent_token"), &options);
+
+    assert!(result.matches.is_empty());
+    assert_eq!(result.termination, GrepTermination::DeadlineExceeded);
+    assert!(result.is_partial());
+    assert!(result.resume_file_offset.is_some());
+    assert!(result.total_files_searched < result.filtered_file_count);
+}
+
+#[test]
+fn one_match_search_honors_deadline_and_keeps_partial_match() {
+    let tmp = TempDir::new().unwrap();
+    let mut content = "ordinary line\n".repeat(700_000);
+    content.push_str("single_deadline_match\n");
+    let picker = create_picker(tmp.path(), &[("large.txt", &content)]);
+    let mut options = plain_opts();
+    options.time_budget_ms = 1;
+
+    let result = picker.grep(&parse_grep_query("single_deadline_match"), &options);
+
+    assert_eq!(result.matches.len(), 1);
+    assert_eq!(result.termination, GrepTermination::DeadlineExceeded);
+    assert!(result.is_partial());
+}
+
+#[test]
+fn external_abort_reports_partial_results_without_mutating_the_signal() {
+    let tmp = TempDir::new().unwrap();
+    let picker = create_picker(tmp.path(), &[("file.txt", "needle\n")]);
+    let abort = Arc::new(AtomicBool::new(true));
+    let mut options = plain_opts();
+    options.abort_signal = Some(Arc::clone(&abort));
+
+    let result = picker.grep(&parse_grep_query("needle"), &options);
+
+    assert_eq!(result.termination, GrepTermination::Aborted);
+    assert!(result.is_partial());
+    assert_eq!(result.total_files_searched, 0);
+    assert_eq!(result.resume_file_offset, Some(0));
+    assert!(abort.load(Ordering::Acquire));
+}
+
+#[test]
+fn buffered_grep_is_safe_during_concurrent_truncation() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("changing.txt");
+    let payload = vec![b'a'; 2 * 1024 * 1024];
+    fs::write(&path, payload).unwrap();
+
+    let mut picker = FilePicker::new_with_content_read_strategy(
+        FilePickerOptions {
+            base_path: tmp.path().to_string_lossy().to_string(),
+            enable_mmap_cache: true,
+            watch: false,
+            ..Default::default()
+        },
+        ContentReadStrategy::Buffered,
+    )
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    let running = Arc::new(AtomicBool::new(true));
+    let writer_running = Arc::clone(&running);
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || {
+        let chunk = vec![b'b'; 2 * 1024 * 1024];
+        while writer_running.load(Ordering::Acquire) {
+            let mut file = fs::File::create(&writer_path).unwrap();
+            file.write_all(&chunk).unwrap();
+        }
+    });
+
+    let mut options = plain_opts();
+    options.max_file_size = 4 * 1024 * 1024;
+    for _ in 0..200 {
+        let result = picker.grep(&parse_grep_query("not-present"), &options);
+        assert_eq!(result.termination, GrepTermination::Complete);
+    }
+
+    running.store(false, Ordering::Release);
+    writer.join().unwrap();
+    assert_eq!(
+        picker.content_read_strategy(),
+        ContentReadStrategy::Buffered
+    );
+    assert_eq!(
+        picker.cache_budget().cached_count.load(Ordering::Relaxed),
+        0,
+        "buffered reads must not populate the persistent mmap cache"
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn explicit_mmap_strategy_populates_the_persistent_cache() {
+    let tmp = TempDir::new().unwrap();
+    let content = format!("needle\n{}", "x".repeat(64 * 1024));
+    fs::write(tmp.path().join("mapped.txt"), content).unwrap();
+    let mut picker = FilePicker::new_with_content_read_strategy(
+        FilePickerOptions {
+            base_path: tmp.path().to_string_lossy().to_string(),
+            watch: false,
+            ..Default::default()
+        },
+        ContentReadStrategy::Mmap,
+    )
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    let result = picker.grep(&parse_grep_query("needle"), &plain_opts());
+
+    assert_eq!(result.matches.len(), 1);
+    assert_eq!(picker.content_read_strategy(), ContentReadStrategy::Mmap);
+    assert_eq!(
+        picker.cache_budget().cached_count.load(Ordering::Relaxed),
+        1
+    );
+}
+
+#[test]
+fn buffered_grep_uses_the_configured_size_limit_not_the_mmap_budget() {
+    let tmp = TempDir::new().unwrap();
+    let mut content = vec![b'x'; 11 * 1024 * 1024];
+    content.extend_from_slice(b"\nlarge_file_needle\n");
+    fs::write(tmp.path().join("large.txt"), content).unwrap();
+
+    let mut picker = FilePicker::new_with_content_read_strategy(
+        FilePickerOptions {
+            base_path: tmp.path().to_string_lossy().to_string(),
+            watch: false,
+            ..Default::default()
+        },
+        ContentReadStrategy::Buffered,
+    )
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    let mut options = plain_opts();
+    options.max_file_size = 12 * 1024 * 1024;
+    let result = picker.grep(&parse_grep_query("large_file_needle"), &options);
+    assert_eq!(result.matches.len(), 1);
 }

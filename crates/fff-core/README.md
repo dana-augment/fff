@@ -18,6 +18,14 @@ fff is a file search toolkit. It is faster than ripgrep and fzf and designed for
 - Cross platform support (Linux, Windows, MacOS)
 - Advnaced constraints syntax allowing to prefilter based on git status, glob, extension, size, timing and more
 
+## Managed embedding
+
+Long-lived processes can start a picker with `FilePicker::start_with_lifecycle`. The returned `FilePickerLifecycle` reports independent `ScanState` and `WatcherState` outcomes, signals shutdown without taking picker locks, and waits for scan, watcher/debouncer, and git worker termination.
+
+Pass `ContentReadStrategy::Buffered` to avoid persistent and transient content mmaps. `ContentReadStrategy::Mmap` preserves the mmap-backed search path for callers that explicitly prefer it. Existing constructors retain their mmap behavior.
+
+Deadline- or abort-limited grep results expose `GrepResult::termination`, `is_partial()`, and an unambiguous `resume_file_offset`.
+
 ## Performance
 
 FFF is designed for high performance and low latency. SIMD optimized where needed, parallelized for multi core systems, efficient sorting and ranking algorithms, memaps and much more.
